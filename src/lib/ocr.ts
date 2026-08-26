@@ -74,6 +74,30 @@ function stripDates(text: string): string {
   return text.replace(new RegExp(DATE_RE.source, 'g'), '').replace(/\s+/g, ' ').trim();
 }
 
+// Document labels/headers in the languages found on Swiss/EU IDs, driving
+// licences and passports — a candidate line matching any of these is a
+// printed label, never a person's actual name.
+const NAME_BLOCKLIST = /FÜHRERAUSWEIS|FUHRERAUSWEIS|LICEN[CS]E|LIZENZ|PERMIS|LICENZA|CARTE\s*D['’]IDENTIT|IDENTITY\s*CARD|IDENTIT[ÄA]TSKARTE|CARTA\s*D['’]IDENTIT|PASSPORT|REISEPASS|PASSEPORT|PASSAPORTO|AUFENTHALT|RESIDENCE|SWITZERLAND|SCHWEIZ|SUISSE|SVIZZERA|SVIZRA|CONFOEDERATIO|HELVETICA|KANTON|CANTON|REPUBLIC|REPUBLIK|EUROPEAN\s*UNION|EUROPÄISCHE|CONDUCERE|LICENÇA|AUSWEIS/i;
+
+// Swiss "place of issue / place" fields are often printed as "Ort/KT" (e.g.
+// "Tägerwilen/TG") — a real name never has a trailing cantonal abbreviation.
+const CANTON_SUFFIX = /\/(AG|AI|AR|BE|BL|BS|FR|GE|GL|GR|JU|LU|NE|NW|OW|SG|SH|SO|SZ|TG|TI|UR|VD|VS|ZG|ZH)$/i;
+
+/** True if a line of OCR text plausibly looks like a person's printed name. */
+function looksLikeName(line: string): boolean {
+  if (line.length < 2 || line.length > 40) return false;
+  if (NAME_BLOCKLIST.test(line)) return false;
+  if (CANTON_SUFFIX.test(line)) return false;
+  if (/^\d/.test(line)) return false;
+  if (/[<>{}[\]0-9"'*_~^|\\]/.test(line)) return false; // OCR noise / stray symbols
+  if (!/[A-Za-zÀ-ÖØ-öø-ÿ]/.test(line)) return false;
+  // Reject lines that are mostly punctuation/symbols (common OCR noise from
+  // borders, holograms, background clutter picked up outside the document).
+  const letters = line.replace(/[^A-Za-zÀ-ÖØ-öø-ÿ]/g, '').length;
+  if (letters / line.length < 0.75) return false;
+  return true;
+}
+
 // ─── Driver's licence (Führerausweis) parser ─────────────────────────────────
 //
 // Swiss credit-card DL field layout (front):
@@ -188,15 +212,7 @@ export function parseLicenseText(raw: string): ScannedLicenseData {
 
   // ── 4. Names (fields 1 & 2, front of card) ──────────────────────────────
   // Names appear on the first few lines; filter out known header words.
-  const headerKeywords = /FÜHRERAUSWEIS|PERMIS|LICENZA|LICENÇA|CONDUIRE|CONDUCERE|SWITZERLAND|SUISSE|SVIZZERA|SVIZRA/i;
-  const nameCandidates = frontLines.filter(l =>
-    l.length >= 2 &&
-    l.length <= 40 &&
-    !headerKeywords.test(l) &&
-    !/^\d/.test(l) &&         // doesn't start with digit
-    !/[<>{}\[\]]/.test(l) &&  // no MRZ characters
-    /[A-Za-zÄÖÜäöüéàèâê]/.test(l), // contains letters
-  );
+  const nameCandidates = frontLines.filter(looksLikeName);
   if (nameCandidates.length >= 1) result.last_name  = nameCandidates[0];
   if (nameCandidates.length >= 2) result.first_name = nameCandidates[1];
 
@@ -236,26 +252,50 @@ export async function extractIdData(
   return parseIdText(text);
 }
 
-function parseIdText(raw: string): ScannedIdData {
+export function parseIdText(raw: string): ScannedIdData {
   const lines = raw.split('\n').map(l => l.trim()).filter(Boolean);
   const result: ScannedIdData = {};
 
-  // MRZ (machine-readable zone) – two or three lines of 30+ chars
-  const mrzLines = lines.filter(l => /^[A-Z0-9<]{25,}$/.test(l.replace(/\s/g, '')));
-  if (mrzLines.length >= 2) {
-    const mrz = mrzLines.map(l => l.replace(/\s/g, '').toUpperCase());
+  // MRZ (machine-readable zone). Real MRZ lines have a FIXED length (TD1 ID
+  // cards: 30 chars × 3 lines; TD3 passports: 44 chars × 2 lines) and are
+  // heavily padded with '<' filler characters. Matching any 25+ char run of
+  // uppercase/digits — as before — false-positives constantly on garbled OCR
+  // noise from the background, which is what produced nonsense names like
+  // "Driving Licence" in the Nachname field. Requiring an exact line length
+  // AND a minimum number of '<' fillers makes a false match extremely unlikely.
+  const normalized = lines.map(l => l.replace(/\s/g, '').toUpperCase());
+  const isMrzLine = (l: string, len: number) =>
+    l.length === len && (l.match(/</g)?.length ?? 0) >= 3;
+
+  let mrz = normalized.filter(l => isMrzLine(l, 30));
+  if (mrz.length < 2) {
+    const td3 = normalized.filter(l => isMrzLine(l, 44));
+    if (td3.length >= 2) mrz = td3;
+  }
+
+  if (mrz.length >= 2) {
     result.id_number = mrzField(mrz[0], 5, 14);
     const rawDob = mrzField(mrz[1], 0, 6);
     if (rawDob) result.date_of_birth = mrzDateToIso(rawDob);
     const rawExp = mrzField(mrz[1], 8, 6);
     if (rawExp) result.expiry_date = mrzDateToIso(rawExp);
     const surnames = mrzField(mrz[0], 5, 39)?.split('<<');
-    if (surnames) {
-      result.last_name  = surnames[0]?.replace(/</g, ' ').trim();
-      result.first_name = surnames[1]?.replace(/</g, ' ').trim();
+    if (surnames?.[0] && looksLikeName(surnames[0].replace(/</g, ' ').trim())) {
+      result.last_name = surnames[0].replace(/</g, ' ').trim();
+    }
+    if (surnames?.[1] && looksLikeName(surnames[1].replace(/</g, ' ').trim())) {
+      result.first_name = surnames[1].replace(/</g, ' ').trim();
     }
     const nat = mrzField(mrz[1], 15, 3);
     if (nat && nat !== '<<<') result.nationality = nat;
+  }
+
+  // Fallback: no valid MRZ found (front-of-card photo, or MRZ unreadable) —
+  // look for printed name lines the same way the licence parser does.
+  if (!result.last_name) {
+    const nameCandidates = lines.filter(looksLikeName);
+    if (nameCandidates.length >= 1) result.last_name  = nameCandidates[0];
+    if (nameCandidates.length >= 2) result.first_name = nameCandidates[1];
   }
 
   // Fallback heuristics
@@ -377,12 +417,7 @@ export function parseVehicleText(raw: string): ScannedVehicleData {
     const nameInline = candidates[0].replace(/Halter(\/in|in)?\s*:?/i, '').trim();
     const nameLines = [nameInline, ...candidates.slice(1)]
       .map(l => l.trim())
-      .filter(l =>
-        l.length >= 3 && l.length <= 50 &&
-        !/^\d/.test(l) &&
-        /[A-Za-zÄÖÜäöü]/.test(l) &&
-        !PLATE_RE.test(l),
-      );
+      .filter(l => looksLikeName(l) && !PLATE_RE.test(l));
     if (nameLines.length >= 1) result.holder_name = nameLines[0];
     // Strasse: Zeile mit Hausnummer am Ende
     const street = candidates.find(l => /[A-Za-zäöüß.\- ]{3,}\s+\d{1,4}[a-z]?$/.test(l.trim()));

@@ -7,6 +7,20 @@ import {
 
 type ScanStatus = 'idle' | 'scanning' | 'processing' | 'done' | 'error';
 
+/** Grayscale + contrast boost — meaningfully improves Tesseract accuracy on noisy phone-camera photos. */
+function applyGrayscaleContrast(ctx: CanvasRenderingContext2D, w: number, h: number) {
+  const imageData = ctx.getImageData(0, 0, w, h);
+  const d = imageData.data;
+  const contrast = 1.35;
+  const midpoint = 128;
+  for (let i = 0; i < d.length; i += 4) {
+    const gray = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+    const adjusted = Math.min(255, Math.max(0, (gray - midpoint) * contrast + midpoint));
+    d[i] = d[i + 1] = d[i + 2] = adjusted;
+  }
+  ctx.putImageData(imageData, 0, 0);
+}
+
 interface PropsId {
   mode: 'id';
   onScanned: (data: ScannedIdData) => void;
@@ -66,9 +80,45 @@ export default function Scanner(props: Props) {
     if (!videoRef.current || !canvasRef.current) return;
     const video  = videoRef.current;
     const canvas = canvasRef.current;
-    canvas.width  = video.videoWidth;
-    canvas.height = video.videoHeight;
-    canvas.getContext('2d')!.drawImage(video, 0, 0);
+
+    // Crop to exactly the guide frame shown on screen (85%×70%, centered),
+    // accounting for the video's object-cover scaling inside the 3:2 preview
+    // box. Feeding OCR the whole camera frame — including everything outside
+    // the guide — was the main source of garbage results (background text,
+    // hands, table edges, etc. all got read as if they were on the document).
+    const containerAspect = 3 / 2;
+    const guideFracW = 0.85;
+    const guideFracH = 0.70;
+    const videoAspect = video.videoWidth / video.videoHeight;
+
+    let visibleW: number, visibleH: number, offsetX: number, offsetY: number;
+    if (videoAspect >= containerAspect) {
+      visibleH = video.videoHeight;
+      visibleW = video.videoHeight * containerAspect;
+      offsetX  = (video.videoWidth - visibleW) / 2;
+      offsetY  = 0;
+    } else {
+      visibleW = video.videoWidth;
+      visibleH = video.videoWidth / containerAspect;
+      offsetX  = 0;
+      offsetY  = (video.videoHeight - visibleH) / 2;
+    }
+
+    const cropW = visibleW * guideFracW;
+    const cropH = visibleH * guideFracH;
+    const cropX = offsetX + (visibleW - cropW) / 2;
+    const cropY = offsetY + (visibleH - cropH) / 2;
+
+    // Upscale small crops — Tesseract reads higher-resolution text far more
+    // reliably than the tiny cropped region a phone camera produces.
+    const MIN_WIDTH = 1000;
+    const scale = Math.max(1, MIN_WIDTH / cropW);
+    canvas.width  = Math.round(cropW * scale);
+    canvas.height = Math.round(cropH * scale);
+    const ctx = canvas.getContext('2d')!;
+    ctx.drawImage(video, cropX, cropY, cropW, cropH, 0, 0, canvas.width, canvas.height);
+    applyGrayscaleContrast(ctx, canvas.width, canvas.height);
+
     stopCamera();
     setStatus('processing');
     setProgress(0);
