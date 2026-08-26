@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, Link } from 'react-router-dom';
 import {
   ChevronLeft, ChevronRight, X, ClipboardList, Car, Send,
   CreditCard, Scan, ShieldCheck, Loader2, AlertCircle,
@@ -844,9 +844,9 @@ function LicenseRequiredScreen({ onBack }: { onBack: () => void }) {
           ))}
         </div>
 
-        <a href="/admin" className="btn-primary">
+        <Link to="/admin" className="btn-primary">
           <KeyRound className="w-4 h-4" /> Lizenz-Key aktivieren
-        </a>
+        </Link>
         <p className="text-xs text-slate-400 dark:text-slate-500">
           Nur Admin-Konten können unter Admin → Lizenz einen Key eingeben.
         </p>
